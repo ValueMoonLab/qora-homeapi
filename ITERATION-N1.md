@@ -1,6 +1,6 @@
 # qora-homeapi 下轮迭代工单 · N+1「配额与优先级」
 
-日期：2026-12-09 ｜ 状态：待开工（排在对抗审计回归之后）
+日期：2026-12-09 ｜ 进度：T3.1 ✅（docs/notes/ai-hotspot-review.md）；T1 ✅ 配额+进度条+过期+手/自动停用（1a63d94，selftest 45/45）；T3.2 ✅ join 冷却+全家日限；T2 ⏸ 等家庭空闲窗口重启 llama-swap；T4 ⏸ 等 GitHub Pages 证书 + 浏览器手动 Enforce HTTPS。
 参考竞品：New API（令牌字段模型）、LM Warden（优先级/抢占、按 key 着色的用量时序图）、AI Hotspot（stdlib 路线对照）、Ferrule（加密入库——本轮不做，面板出 LAN 前立项）。
 
 约束不变：纯标准库、单文件深色面板、四层分组渲染（LAYER_META）结构冻结、局域网安全默认、中文文案、称谓=男主人/女主人/孩子/系统。
