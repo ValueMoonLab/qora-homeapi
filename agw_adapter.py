@@ -216,7 +216,10 @@ def fetch_logs():
 
 def collect_usage():
     now = datetime.now(timezone.utc)
-    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    local_now = now.astimezone()
+    # 面板是 UTC+8 家庭语境：月份过滤与按日分桶都走本地时区，
+    # 否则 UTC 日界 = 早 8 点翻日，"今日请求数"会跨两天。
+    month_start = local_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     meta = load_json("key_meta.json", {})
     id_map = {resource_name(item): public_id(resource_name(item), item) for item in key_resources()}
     for name, values in meta.items():
@@ -229,9 +232,12 @@ def collect_usage():
     for log in fetch_logs():
         try:
             started = datetime.fromisoformat(str(log.get("startedAt")).replace("Z", "+00:00"))
-        except ValueError:
+        except (ValueError, TypeError):
             continue
-        if started < month_start:
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        # 月份过滤与按日分桶按本地时区（家庭面板是 UTC+8 语境，UTC 日界=早8点翻日，违反直觉）
+        if started.astimezone() < month_start:
             continue
         attrs = log.get("attributes") or {}
         gen_ai = log.get("genAi") or {}
@@ -244,19 +250,21 @@ def collect_usage():
             if identity not in bucket:
                 bucket[identity] = empty_usage()
             add_usage(bucket[identity], log)
-        day = started.date().isoformat()
+        day = started.astimezone().date().isoformat()
         if day not in daily:
             daily[day] = empty_usage()
         add_usage(daily[day], log)
     by_key_rows = []
+    issued = load_json("issued_keys.json", {})
     for name, values in sorted(by_key.items()):
-        by_key_rows.append({"key_id": id_map.get(name), "key_name": name, "key_hint": "sk-...????", **values})
+        hint = meta.get(name, {}).get("key_hint") or (issued.get(name) or {}).get("key_hint") or "sk-...????"
+        by_key_rows.append({"key_id": id_map.get(name), "key_name": name, "key_hint": hint, **values})
     by_person_rows = []
     for name, values in sorted(by_person.items()):
         by_person_rows.append({"person_id": person_id(name), "person_name": name, **values})
     return {
         "from": month_start.date().isoformat(),
-        "to": now.date().isoformat(),
+        "to": local_now.date().isoformat(),
         "totals": totals,
         "previous": empty_usage(),
         "series": [],
@@ -335,7 +343,7 @@ def list_keys():
             rows.append({
                 "id": values.get("legacy_id") or values.get("resource_id"),
                 "resource_id": values.get("resource_id"), "name": name,
-                "prefix": "sk-home", "key_hint": "sk-...????", "team_id": 1,
+                "prefix": "sk-home", "key_hint": values.get("key_hint") or "sk-...????", "team_id": 1,
                 "person_id": person_id(values.get("person")), "person_name": values.get("person"),
                 "label_ids": [label_by_name(values.get("layer"))["id"]] if label_by_name(values.get("layer")) else [],
                 "labels": [label_by_name(values.get("layer"))] if label_by_name(values.get("layer")) else [],
@@ -472,11 +480,22 @@ def model_list():
     return {"data": [{"id": i, "name": name, "provider": "openai_compatible", "is_active": True} for i, name in enumerate(names, 1)], "total": len(names)}
 
 
+def _redact_secrets(body):
+    """纵深防御：agentgateway /api/runtime 若回显任何配置密钥，一律打码后再出面板。"""
+    if isinstance(body, str):
+        return SECRET_PATTERN.sub("[已隐藏]", body)
+    if isinstance(body, list):
+        return [_redact_secrets(item) for item in body]
+    if isinstance(body, dict):
+        return {name: _redact_secrets(item) for name, item in body.items()}
+    return body
+
+
 def dispatch(method, target, payload):
     parsed = urlsplit(target)
     path = parsed.path
     if path == "/api/runtime":
-        return 200, admin("GET", "/api/runtime")
+        return 200, _redact_secrets(admin("GET", "/api/runtime"))
     if path == "/api/keys":
         if method == "GET":
             return 200, list_keys()
@@ -529,9 +548,12 @@ class AdapterHandler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(authorization, "Bearer " + self.server.master_key):
             self.send_json(401, {"error": "适配层鉴权失败。"})
             return
+        if self.headers.get("Transfer-Encoding"):
+            self.send_json(411, {"error": "不支持分块传输的请求体。"})
+            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if length < 0:
+            if length < 0 or length > 8 * 1024 * 1024:
                 raise ValueError
             payload = json.loads(self.rfile.read(length) or b"{}") if length else {}
             if not isinstance(payload, dict):

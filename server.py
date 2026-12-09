@@ -25,6 +25,7 @@ HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length",
 }
+MAX_BODY = 8 * 1024 * 1024
 
 
 def load_master_key():
@@ -95,12 +96,18 @@ class HomeAPIHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def proxy(self, path):
+        if self.headers.get("Transfer-Encoding"):
+            self.send_json(411, {"error": "不支持分块传输的请求体。"})
+            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length < 0:
                 raise ValueError
         except ValueError:
             self.send_json(400, {"error": "请求长度无效。"})
+            return
+        if length > MAX_BODY:
+            self.send_json(413, {"error": "请求体过大。"})
             return
         body = self.rfile.read(length) if length else None
         headers = {
@@ -160,6 +167,8 @@ class HomeAPIHandler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > MAX_BODY:
+                raise ValueError
             raw = self.rfile.read(length) if length else b"{}"
             req = json.loads(raw or b"{}")
             if not isinstance(req, dict):

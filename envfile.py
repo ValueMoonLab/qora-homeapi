@@ -6,7 +6,11 @@ from pathlib import Path
 def load_env(path=None):
     env_file = Path(path) if path is not None else Path(__file__).with_name(".env")
     try:
-        lines = env_file.read_text(encoding="utf-8-sig").splitlines()
+        # Windows 记事本/GBK 编辑器保存的 .env 不是 UTF-8：回退 GBK，避免导入期崩溃
+        try:
+            lines = env_file.read_text(encoding="utf-8-sig").splitlines()
+        except UnicodeDecodeError:
+            lines = env_file.read_text(encoding="gbk", errors="replace").splitlines()
     except OSError:
         return
     for line in lines:

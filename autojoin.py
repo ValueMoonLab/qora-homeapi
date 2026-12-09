@@ -5,6 +5,7 @@
 import ipaddress
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -43,7 +44,25 @@ def lan_ok(ip):
         addr = ipaddress.ip_address(ip)
     except ValueError:
         return False
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped  # Windows 双栈局域网连接常以 ::ffff:10.0.0.x 出现
     return addr.is_loopback or any(addr in net for net in ALLOWED_NETS)
+
+
+def _norm_ip(ip):
+    """IPv4-mapped IPv6 归一为 IPv4；去掉 IPv6 scope-id；非法值原样返回。"""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        return str(addr.ipv4_mapped)
+    return str(addr)
+
+
+def _ip_slug(ip):
+    """IP → 钥匙名安全片段（IPv6 冒号/双冒号压成单横线，IPv4 行为与旧版一致）。"""
+    return re.sub(r"[^0-9a-z]+", "-", ip.lower()).strip("-")
 
 
 def _load():
@@ -85,6 +104,7 @@ def join(ip, device, master_key, person=None, layer=None, app=None):
     """
     if not lan_ok(ip):
         return 403, {"error": "仅限家庭局域网设备领取。"}
+    ip = _norm_ip(ip)  # ::ffff:10.0.0.5 → 10.0.0.5：配额/命名/限流统一按规范 IP
     now = time.time()
     with _lock:
         hist = [t for t in _attempts.get(ip, []) if now - t < RATE_WINDOW]
@@ -102,7 +122,7 @@ def join(ip, device, master_key, person=None, layer=None, app=None):
         if layer == "app" and not person:
             return 400, {"error": "应用层钥匙必须指定家庭成员（person）。"}
         suffix = f"-{safe_app}" if safe_app else ""
-        name = f"lan-{ip.replace('.', '-')}-{safe}{suffix}"
+        name = f"lan-{_ip_slug(ip)}-{safe}{suffix}"
 
         store = _load()
         rec = store.get(name)
@@ -120,7 +140,7 @@ def join(ip, device, master_key, person=None, layer=None, app=None):
             else:
                 return 200, _public(rec, reused=True)
 
-        ip_keys = [k for k in store if k.startswith(f"lan-{ip.replace('.', '-')}-")]
+        ip_keys = [k for k in store if k.startswith(f"lan-{_ip_slug(ip)}-")]
         if len(ip_keys) >= MAX_KEYS_PER_IP:
             return 409, {"error": f"本设备已领满 {MAX_KEYS_PER_IP} 把钥匙，请复用已有钥匙。"}
 
@@ -211,7 +231,7 @@ def _public(rec, reused):
 def revoke_ip(ip, master_key):
     """停用某 IP 领过的所有钥匙（管理用）。"""
     store = _load()
-    prefix = f"lan-{ip.replace('.', '-')}-"
+    prefix = f"lan-{_ip_slug(_norm_ip(ip))}-"
     done = []
     for name, rec in list(store.items()):
         if name.startswith(prefix):
