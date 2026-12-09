@@ -245,6 +245,9 @@ async function claim(){
    +'\\n\\n'+(j.reused?'（这是你之前领过的钥匙）':'（新钥匙，请保存）')):('领取失败: '+(j.error||r.status));
  }catch(e){out.textContent='网络错误: '+e}
 }
+const qs=new URLSearchParams(location.search);
+if(qs.get('device'))document.getElementById('dev').value=qs.get('device');
+if(qs.get('person'))document.getElementById('person').value=qs.get('person');
 </script></body></html>"""
 
 

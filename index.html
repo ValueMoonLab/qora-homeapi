@@ -439,8 +439,17 @@
 
     function renderDevices(keys) {
       document.querySelectorAll(".device").forEach((card) => {
+        if (!card.dataset.bound) {
+          card.dataset.bound = "1";
+          card.style.cursor = "pointer";
+          card.addEventListener("click", () => {
+            const label = card.querySelector("h3").textContent.trim();
+            location.href = "/join?device=" + encodeURIComponent(label);
+          });
+        }
         const aliases = deviceAliases[card.dataset.device];
-        const key = keys.find((item) => aliases.includes(String(item.name || "").trim().toLowerCase()));
+        const lname = (key) => String(key.name || "").trim().toLowerCase();
+        const key = keys.find((item) => aliases.some((a) => lname(item) === a || lname(item).includes("-" + a) || lname(item).includes(a + "-")));
         const models = key ? keyModels(key) : [];
         card.classList.toggle("bound", Boolean(key));
         card.querySelector(".badge").textContent = key ? "已绑定" : "待绑定";
