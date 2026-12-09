@@ -202,6 +202,9 @@ class HomeAPIHandler(BaseHTTPRequestHandler):
             self.serve_index()
         elif parsed.path in ("/join", "/join/"):
             self.handle_join()
+        elif parsed.path in ("/api/lan/devices", "/api/lan/devices/"):
+            import lan_devices
+            self.send_json(200, lan_devices.get_devices())
         elif parsed.path.startswith("/api/"):
             path = parsed.path
             if parsed.query:

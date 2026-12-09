@@ -75,6 +75,16 @@
     .device h3 { margin: 17px 0 2px; font-size: 17px; font-weight: 600; }
     .device-key { color: var(--muted); font-size: 12px; min-height: 20px; }
     .device-foot { display: flex; justify-content: space-between; gap: 8px; margin-top: 14px; color: var(--muted); font-size: 12px; }
+    a.device { display: block; text-decoration: none; color: inherit; min-height: 120px; }
+    a.device h3 { margin-top: 13px; font-size: 15px; }
+    .lan-more-wrap { grid-column: 1 / -1; }
+    .lan-more { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 99px; padding: 7px 16px; font-size: 12px; cursor: pointer; }
+    .lan-more:hover { color: var(--green); border-color: #3c5446; }
+    .lan-others { grid-column: 1 / -1; display: none; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+    .lan-others.show { display: grid; }
+    a.device.lan-other { min-height: 96px; padding: 14px 16px; opacity: .85; }
+    a.device.lan-other h3 { margin-top: 9px; font-size: 13px; }
+    @media (max-width: 860px) { .lan-others { grid-template-columns: repeat(2, 1fr); } }
     .device-foot strong { color: #c9d8cf; font-weight: 500; }
     .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
     .stat { padding: 20px 21px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-soft); }
@@ -188,6 +198,14 @@
         <article class="device" data-device="tv"><div class="device-top"><span class="device-icon">📺</span><span class="badge">待绑定</span></div><h3>电视</h3><div class="device-key">尚未绑定设备钥匙</div><div class="device-foot"><span>可用模型</span><strong>—</strong></div></article>
         <article class="device" data-device="child"><div class="device-top"><span class="device-icon">🧒</span><span class="badge">待绑定</span></div><h3>孩子</h3><div class="device-key">尚未绑定设备钥匙</div><div class="device-foot"><span>可用模型</span><strong>—</strong></div></article>
       </div>
+    </section>
+
+    <section aria-labelledby="lanTitle">
+      <div class="section-head">
+        <h2 class="section-title" id="lanTitle">在网设备 <span class="count" id="lanCount">—</span></h2>
+        <span class="section-note" id="lanUpdated">路由器 DHCP 实时探测 · 点设备领钥匙</span>
+      </div>
+      <div class="devices" id="lanDevices"><div class="empty" style="grid-column:1/-1">正在扫描局域网…</div></div>
     </section>
 
     <section class="section" aria-labelledby="usageTitle">
@@ -503,6 +521,47 @@
       }
     }
 
+    async function refreshLan() {
+      try {
+        const res = await fetchJSON("/api/lan/devices");
+        const icons = { phone: "📱", computer: "💻", tablet: "📲", tv: "📺", other: "·" };
+        const main = res.devices.filter((d) => d.type !== "other");
+        const rest = res.devices.filter((d) => d.type === "other");
+        const list = $("lanDevices");
+        list.replaceChildren();
+        const card = (d, collapsed) => {
+          const a = element("a", "device lan" + (collapsed ? " lan-other" : ""));
+          a.href = "/join?device=" + encodeURIComponent(d.name || d.hostname || d.ip);
+          a.title = (d.ip || "") + (d.hostname ? " · " + d.hostname : "");
+          const top = element("div", "device-top");
+          top.append(element("span", "device-icon", collapsed ? "🧩" : icons[d.type] || "🧩"),
+                     element("span", "badge", d.keys ? "已有钥匙" : "点领钥匙"));
+          const label = (d.name && d.name !== d.hostname ? d.name : d.hostname) || d.ip;
+          const body = element("h3", null, label.length > 16 ? label.slice(0, 15) + "…" : label);
+          const foot = element("div", "device-key", d.ip + " · " + d.mac.slice(0, 8).toUpperCase() + "…");
+          a.append(top, body, foot);
+          return a;
+        };
+        main.forEach((d) => list.append(card(d, false)));
+        if (rest.length) {
+          const toggle = element("button", "lan-more", `其他智能设备 ${rest.length} 台 ▾`);
+          toggle.type = "button";
+          let open = false;
+          const holder = element("div", "lan-others");
+          toggle.addEventListener("click", () => { open = !open; holder.classList.toggle("show", open); toggle.textContent = `其他智能设备 ${rest.length} 台 ${open ? "▴" : "▾"}`; });
+          rest.forEach((d) => holder.append(card(d, true)));
+          const wrap = element("div", "lan-more-wrap");
+          wrap.append(toggle);
+          list.append(wrap, holder);
+        }
+        $("lanCount").textContent = res.devices.length + " 台在线";
+        $("lanUpdated").textContent = res.stale ? "路由器暂不可达 · 显示上次结果" : "路由器 DHCP 实时探测 · 点设备领钥匙";
+      } catch (e) {
+        $("lanDevices").replaceChildren(element("div", "error-state", "在网设备探测暂时不可用。"));
+        $("lanCount").textContent = "";
+      }
+    }
+
     async function refresh() {
       if (loading) return;
       loading = true;
@@ -543,10 +602,12 @@
       }
     }
 
-    $("refresh").addEventListener("click", refresh);
+    $("refresh").addEventListener("click", () => { refresh(); refreshLan(); });
     loadSettings();
     refresh();
+    refreshLan();
     setInterval(refresh, 30000);
+    setInterval(refreshLan, 30000);
   </script>
 </body>
 </html>
