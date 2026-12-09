@@ -99,6 +99,26 @@
     .model-tags { display: flex; flex-wrap: wrap; gap: 6px; }
     .tag { padding: 2px 8px; border: 1px solid #314039; border-radius: 6px; color: #bfd0c5; background: #19211c; font-size: 11px; white-space: nowrap; }
     .money { font-variant-numeric: tabular-nums; }
+    .quota-bar { margin-top: 7px; width: 170px; height: 6px; border-radius: 99px; background: #202923; overflow: hidden; }
+    .quota-fill { height: 100%; border-radius: 99px; }
+    .quota-fill.q-green { background: var(--green); }
+    .quota-fill.q-amber { background: var(--amber); }
+    .quota-fill.q-red { background: var(--red); }
+    .quota-text { margin-top: 3px; color: var(--muted); font-size: 11px; white-space: nowrap; }
+    .quota-text.q-red { color: var(--red); }
+    .quota-text.q-amber { color: var(--amber); }
+    .chip { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 99px; font-size: 10px; background: #202923; color: var(--muted); }
+    .chip.red { color: var(--red); background: rgba(240,142,134,.1); }
+    .chip.amber { color: var(--amber); background: rgba(231,188,112,.1); }
+    .chip.green { color: var(--green); background: var(--green-soft); }
+    .key-actions { margin-top: 6px; display: flex; gap: 6px; }
+    .key-btn { border: 1px solid var(--line); border-radius: 7px; padding: 3px 9px; font-size: 11px; color: var(--text); background: var(--panel-soft); cursor: pointer; }
+    .key-btn:hover { border-color: #4b6957; }
+    .key-btn.danger { color: var(--red); border-color: rgba(240,142,134,.35); }
+    .key-btn[disabled] { opacity: .5; cursor: wait; }
+    .switch-row { display: flex; align-items: center; gap: 8px; }
+    .switch { display: inline-flex; align-items: center; gap: 7px; border: 1px solid var(--line); border-radius: 99px; padding: 5px 12px; color: var(--muted); background: var(--panel-soft); cursor: pointer; font-size: 12px; }
+    .switch.on { color: var(--green); border-color: #335a43; background: var(--green-soft); }
     .status { display: inline-flex; align-items: center; gap: 6px; color: var(--green); font-size: 12px; }
     .status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
     .status.off { color: var(--red); }
@@ -184,7 +204,7 @@
 
     <section class="section" aria-labelledby="keysTitle">
       <div class="panel">
-        <div class="panel-head"><h2 id="keysTitle">设备钥匙 <span class="count" id="keyCount">Virtual Key</span></h2><span class="section-note">服务端安全代理 · 密钥不保存在浏览器</span></div>
+        <div class="panel-head"><h2 id="keysTitle">设备钥匙 <span class="count" id="keyCount">Virtual Key</span></h2><div class="switch-row"><button class="switch" id="autoDisableSwitch" type="button" title="开启后：钥匙用量打满配额或到期即自动停用（默认关闭）"><span id="autoDisableDot">○</span><span id="autoDisableText">超额自动停用：关</span></button><span class="section-note">服务端安全代理 · 密钥不保存在浏览器</span></div></div>
         <div class="table-wrap">
           <table>
             <thead><tr><th>名称</th><th>可用模型 · Model Access</th><th>本月用量 · Spend</th><th>状态</th></tr></thead>
@@ -327,8 +347,13 @@
       const models = keyModels(key);
       const row = element("tr");
       const nameCell = element("td");
-      nameCell.append(element("div", "key-name", key.name || `设备 ${key.id}`));
+      const nameLine = element("div", "key-name");
+      nameLine.append(key.name || `设备 ${key.id}`);
+      if (key.priority && key.priority !== 5) nameLine.append(element("span", "chip", `优先 ${key.priority}`));
+      nameCell.append(nameLine);
       if (key.key_hint) nameCell.append(element("div", "key-hint", key.key_hint));
+      const quota = keyQuotaCell(key);
+      if (quota) nameCell.append(quota);
       const modelCell = element("td");
       if (models.length) {
         const tags = element("div", "model-tags");
@@ -337,11 +362,78 @@
       } else modelCell.textContent = "未限制";
       const spend = key.spend_usd ?? usageByKey.get(key.id)?.cost_usd ?? 0;
       const blocked = key.blocked === true || key.status === "blocked" || key.status === "revoked";
-      const expired = key.expires_at && new Date(key.expires_at).getTime() <= Date.now();
+      const expired = keyExpired(key);
       const status = element("td");
       status.append(element("span", blocked || expired ? "status off" : "status", blocked ? "已停用" : expired ? "已过期" : "使用中"));
+      if (key.auto_disabled && blocked) status.append(element("span", "chip red", "超额自动停用"));
+      if (!blocked && (key.quota_exceeded || expired)) {
+        const btn = element("button", "key-btn danger", "一键停用");
+        btn.type = "button";
+        btn.addEventListener("click", () => blockKey(key, true, btn));
+        const actions = element("div", "key-actions");
+        actions.append(btn);
+        status.append(actions);
+      } else if (blocked && key.auto_disabled) {
+        const btn = element("button", "key-btn", "恢复启用");
+        btn.type = "button";
+        btn.addEventListener("click", () => blockKey(key, false, btn));
+        const actions = element("div", "key-actions");
+        actions.append(btn);
+        status.append(actions);
+      }
       row.append(nameCell, modelCell, element("td", "money", `$${Number(spend).toFixed(2)}`), status);
       return row;
+    }
+    function keyExpired(key) {
+      return key.expired === true || (key.expires_at && new Date(key.expires_at).getTime() <= Date.now());
+    }
+    function quotaColor(pct) {
+      return pct >= 95 ? "q-red" : pct >= 70 ? "q-amber" : "q-green";
+    }
+    function keyQuotaCell(key) {
+      if (!key.quota_tokens) return null;
+      const wrap = element("div");
+      const pct = Math.max(0, Number(key.quota_pct || 0));
+      const bar = element("div", "quota-bar");
+      const fill = element("div", `quota-fill ${quotaColor(pct)}`);
+      fill.style.width = Math.min(100, pct) + "%";
+      bar.append(fill);
+      wrap.append(bar);
+      const periodNames = { daily: "日", monthly: "月", total: "累计" };
+      const text = element("div", `quota-text ${quotaColor(pct)}`,
+        `配额 ${formatNumber(key.quota_used)} / ${formatNumber(key.quota_tokens)} 字粒（${periodNames[key.quota_period] || "月"}）· ${pct.toFixed(1)}%`);
+      wrap.append(text);
+      if (keyExpired(key) && key.expires_at) wrap.append(element("span", "chip red", "已过期 " + String(key.expires_at).slice(0, 10)));
+      else if (key.quota_exceeded) wrap.append(element("span", "chip red", "已超配额"));
+      else if (key.expires_at) {
+        const days = Math.ceil((new Date(key.expires_at).getTime() - Date.now()) / 86400000);
+        if (days <= 3) wrap.append(element("span", "chip amber", `${days > 0 ? days + " 天后到期" : "今日到期"}`));
+      }
+      return wrap;
+    }
+    async function patchJSON(path, body) {
+      const response = await fetch(path, { method: "PATCH", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify(body), cache: "no-store" });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data) throw new Error(data?.error || `请求失败（${response.status}）`);
+      return data;
+    }
+    async function blockKey(key, blocked, btn) {
+      btn.disabled = true;
+      btn.textContent = "处理中…";
+      try {
+        await patchJSON(`/api/keys/${encodeURIComponent(key.id ?? key.name)}`, { blocked });
+        await refresh();
+      } catch (error) {
+        btn.disabled = false;
+        btn.textContent = blocked ? "一键停用" : "恢复启用";
+        showNotice(error.message || "操作失败，请稍后重试。");
+      }
+    }
+    let lastNotice = "";
+    function showNotice(message) {
+      lastNotice = message || lastNotice;
+      $("notice").classList.add("show");
+      $("noticeText").textContent = lastNotice;
     }
 
     function renderDevices(keys) {
@@ -432,8 +524,8 @@
       const failed = failures.length > 0;
       $("connection").className = "connection " + (failed ? "error" : "ok");
       $("connectionText").textContent = failed ? "部分数据不可用" : "服务运行正常";
-      $("notice").classList.toggle("show", failed);
-      $("noticeText").textContent = failed ? `${failures.join("、")}读取失败。请确认家庭模型服务正在运行，或稍后重试；已显示的数据仍可使用。` : "";
+      $("notice").classList.toggle("show", failed || !!lastNotice);
+      $("noticeText").textContent = failed ? `${failures.join("、")}读取失败。请确认家庭模型服务正在运行，或稍后重试；已显示的数据仍可使用。` : lastNotice;
       $("updated").textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
       } finally {
         $("refresh").disabled = false;
@@ -442,6 +534,7 @@
     }
 
     $("refresh").addEventListener("click", refresh);
+    loadSettings();
     refresh();
     setInterval(refresh, 30000);
   </script>

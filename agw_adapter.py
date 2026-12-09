@@ -28,6 +28,11 @@ HOME_MODELS = tuple(item.strip() for item in os.environ.get(
 LOCK = threading.RLock()
 USAGE_CACHE = {"at": 0.0, "data": None}
 SECRET_PATTERN = re.compile(r"sk-[A-Za-z0-9_-]{20,}")
+# T1 配额：全部为面板侧记账（走 /api/keys、/api/usage 的缓存聚合），
+# 推理转发热路径（dispatch 之外的 /v1 通路）不做任何同步计算。
+QUOTA_PERIODS = ("daily", "monthly", "total")
+DEFAULT_PRIORITY = 5
+SETTINGS_DEFAULTS = {"auto_disable_over_quota": False}
 
 
 class APIError(Exception):
@@ -58,6 +63,7 @@ DATA_DEFAULTS = {
                     {"id": 2, "name": "app", "color": "violet"},
                     {"id": 3, "name": "shared", "color": "gray"}],
     "issued_keys.json": {},
+    "settings.json": dict(SETTINGS_DEFAULTS),
 }
 
 
@@ -214,6 +220,173 @@ def fetch_logs():
     raise APIError(502, "日志页数过多，请缩小统计范围。")
 
 
+def _aware(value):
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def parse_iso(value):
+    """ISO/日期字符串 → aware datetime；无效或缺省返回 None。"""
+    if not value:
+        return None
+    try:
+        return _aware(datetime.fromisoformat(str(value).replace("Z", "+00:00")))
+    except (ValueError, TypeError):
+        return None
+
+
+def log_tokens(log):
+    usage = log.get("usage") or {}
+    attrs = log.get("attributes") or {}
+    return (int(usage.get("inputTokens") or attrs.get("gen_ai.usage.input_tokens") or 0)
+            + int(usage.get("outputTokens") or attrs.get("gen_ai.usage.output_tokens") or 0))
+
+
+def quota_fields(name, meta, qstats):
+    """T1 面板侧配额记账：used/pct/exceeded/expired。全部可选字段，缺省=不限。"""
+    meta = meta or {}
+    q = qstats or {}
+    quota = meta.get("quota_tokens")
+    try:
+        quota = int(quota) if quota else None
+    except (TypeError, ValueError):
+        quota = None
+    period = meta.get("quota_period") if meta.get("quota_period") in QUOTA_PERIODS else "monthly"
+    used = q.get("total", 0) if period == "total" else q.get("day", 0) if period == "daily" else q.get("month", 0)
+    used = int(used or 0)
+    expired_at = parse_iso(meta.get("expires_at"))
+    expired = bool(expired_at and expired_at <= datetime.now(timezone.utc))
+    try:
+        priority = int(meta.get("priority") if meta.get("priority") is not None else DEFAULT_PRIORITY)
+    except (TypeError, ValueError):
+        priority = DEFAULT_PRIORITY
+    return {
+        "quota_tokens": quota,
+        "quota_period": period if quota else None,
+        "quota_used": used if quota else None,
+        "quota_pct": round(used * 100.0 / quota, 1) if quota else None,
+        "quota_exceeded": bool(quota and used >= quota),
+        "expires_at": meta.get("expires_at"),
+        "expired": expired,
+        "priority": priority,
+        "auto_disabled": bool(meta.get("auto_disabled")),
+    }
+
+
+def get_settings():
+    stored = load_json("settings.json", {})
+    out = dict(SETTINGS_DEFAULTS)
+    for key in SETTINGS_DEFAULTS:
+        if key in stored:
+            out[key] = bool(stored[key])
+    return out
+
+
+def set_settings(payload):
+    with LOCK:
+        current = get_settings()
+        if "auto_disable_over_quota" in payload:
+            current["auto_disable_over_quota"] = bool(payload["auto_disable_over_quota"])
+        save_json("settings.json", current)
+    return current
+
+
+def validate_quota_updates(payload):
+    """校验 key_meta 配额字段（quota_tokens/quota_period/expires_at/priority）。"""
+    out = {}
+    if "quota_tokens" in payload:
+        value = payload["quota_tokens"]
+        if value is None or value == "":
+            out["quota_tokens"] = None
+        else:
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                raise APIError(400, "配额必须是整数 token 数。")
+            if value <= 0:
+                raise APIError(400, "配额必须大于 0（留空表示不限）。")
+            out["quota_tokens"] = value
+    if "quota_period" in payload:
+        period = payload["quota_period"]
+        if period in (None, ""):
+            out["quota_period"] = None
+        elif period not in QUOTA_PERIODS:
+            raise APIError(400, "配额周期仅支持 daily / monthly / total。")
+        else:
+            out["quota_period"] = period
+    if "expires_at" in payload:
+        raw = payload["expires_at"]
+        if raw in (None, ""):
+            out["expires_at"] = None
+        elif parse_iso(raw) is None:
+            raise APIError(400, "到期日格式无效（YYYY-MM-DD 或 ISO 8601）。")
+        else:
+            out["expires_at"] = str(raw)
+    if "priority" in payload:
+        try:
+            priority = int(payload["priority"])
+        except (TypeError, ValueError):
+            raise APIError(400, "优先级必须是 1-9 的整数。")
+        if not 1 <= priority <= 9:
+            raise APIError(400, "优先级范围是 1-9（1 最高）。")
+        out["priority"] = priority
+    return out
+
+
+def meta_name_for(identifier):
+    resource = find_resource(identifier)
+    if resource:
+        return resource_name(resource)
+    with LOCK:
+        meta = load_json("key_meta.json", {})
+        return next((key for key, value in meta.items()
+                     if str(value.get("legacy_id")) == str(identifier)
+                     or value.get("resource_id") == str(identifier)), None)
+
+
+def update_key_meta(identifier, payload):
+    """面板侧修改钥匙的配额/优先级元数据（不动网关资源，不触推理路径）。"""
+    updates = validate_quota_updates(payload)
+    if not updates:
+        raise APIError(400, "没有可更新的配额字段。")
+    name = meta_name_for(identifier)
+    if not name:
+        raise APIError(404, "设备钥匙不存在。")
+    with LOCK:
+        meta = load_json("key_meta.json", {})
+        values = meta.setdefault(name, {})
+        values.update(updates)
+        save_json("key_meta.json", meta)
+    return {"ok": True, "name": name, **updates}
+
+
+def maybe_auto_disable(usage_data):
+    """开关开启时：超配额/过期的钥匙走现有 revoke 通道停用，并标 auto_disabled。
+    幂等：已 revoked 或已 auto_disabled 的钥匙跳过 → 重复触发只发一次 admin 调用。"""
+    if not get_settings().get("auto_disable_over_quota"):
+        return []
+    qstats = (usage_data or {}).get("quota_stats", {})
+    done = []
+    meta = load_json("key_meta.json", {})
+    for name, values in meta.items():
+        if values.get("revoked") or values.get("auto_disabled"):
+            continue
+        fields = quota_fields(name, values, qstats.get(name))
+        if not (fields["quota_exceeded"] or fields["expired"]):
+            continue
+        identifier = values.get("resource_id") or values.get("legacy_id") or name
+        try:
+            block_key(identifier, True)
+        except APIError:
+            continue
+        with LOCK:
+            fresh = load_json("key_meta.json", {})
+            if name in fresh:
+                fresh[name]["auto_disabled"] = True
+                save_json("key_meta.json", fresh)
+        done.append(name)
+    return done
+
+
 def collect_usage():
     now = datetime.now(timezone.utc)
     local_now = now.astimezone()
@@ -229,6 +402,10 @@ def collect_usage():
     by_model = {}
     by_person = {}
     daily = {}
+    # T1 配额记账：per-key 的 day/month（本地时区口径）/total（全量）token 和。
+    # 与月度面板口径不同——quota total 需要跨月日志，所以在月份过滤之前累加。
+    quota_stats = {}
+    today = local_now.date()
     for log in fetch_logs():
         try:
             started = datetime.fromisoformat(str(log.get("startedAt")).replace("Z", "+00:00"))
@@ -236,12 +413,20 @@ def collect_usage():
             continue
         if started.tzinfo is None:
             started = started.replace(tzinfo=timezone.utc)
-        # 月份过滤与按日分桶按本地时区（家庭面板是 UTC+8 语境，UTC 日界=早8点翻日，违反直觉）
-        if started.astimezone() < month_start:
-            continue
         attrs = log.get("attributes") or {}
-        gen_ai = log.get("genAi") or {}
         key_name = attrs.get("agw.api_key.name") or attrs.get("agentgateway.user") or "unknown"
+        qs = quota_stats.setdefault(key_name, {"day": 0, "month": 0, "total": 0})
+        tokens = log_tokens(log)
+        local_started = started.astimezone()
+        qs["total"] += tokens
+        if local_started >= month_start:
+            qs["month"] += tokens
+        if local_started.date() == today:
+            qs["day"] += tokens
+        # 月份过滤与按日分桶按本地时区（家庭面板是 UTC+8 语境，UTC 日界=早8点翻日，违反直觉）
+        if local_started < month_start:
+            continue
+        gen_ai = log.get("genAi") or {}
         model = gen_ai.get("requestModel") or attrs.get("gen_ai.request.model") or "unknown"
         key_meta = meta.get(key_name) or {}
         person = key_meta.get("person") or "未归属"
@@ -275,6 +460,7 @@ def collect_usage():
         "by_model": [{"model_name": name, **values} for name, values in sorted(by_model.items())],
         "by_end_user": [],
         "by_tag": [],
+        "quota_stats": quota_stats,
     }
 
 
@@ -283,10 +469,16 @@ def usage():
         if USAGE_CACHE["data"] is None or time.monotonic() - USAGE_CACHE["at"] > 5:
             USAGE_CACHE["data"] = collect_usage()
             USAGE_CACHE["at"] = time.monotonic()
+            # T1：超配额自动停用只挂在这条面板刷新路径上（5s 缓存），
+            # 开关默认关；推理 /v1 转发热路径完全不经过这里。
+            try:
+                maybe_auto_disable(USAGE_CACHE["data"])
+            except (OSError, KeyError, TypeError, ValueError, APIError):
+                pass
         return USAGE_CACHE["data"]
 
 
-def key_public(resource, stats=None):
+def key_public(resource, stats=None, quota_stats=None):
     name = resource_name(resource)
     value = resource.get("value") or {}
     meta = load_json("key_meta.json", {}).get(name, {})
@@ -330,29 +522,34 @@ def key_public(resource, stats=None):
         "created_at": resource.get("createdAt"),
         "rpm_limit": meta.get("rpm_limit"),
         "max_parallel_requests": meta.get("max_parallel_requests"),
+        **quota_fields(name, meta, (quota_stats or {}).get(name)),
     }
 
 
 def list_keys():
-    stats = {item["key_name"]: item for item in usage().get("by_key", [])}
-    rows = [key_public(resource, stats) for resource in key_resources()]
+    data = usage()
+    stats = {item["key_name"]: item for item in data.get("by_key", [])}
+    qstats = data.get("quota_stats", {})
+    rows = [key_public(resource, stats, qstats) for resource in key_resources()]
     meta = load_json("key_meta.json", {})
     active_names = {resource_name(resource) for resource in key_resources()}
     for name, values in meta.items():
         if values.get("revoked") and name not in active_names:
+            label = label_by_name(values.get("layer"))
             rows.append({
                 "id": values.get("legacy_id") or values.get("resource_id"),
                 "resource_id": values.get("resource_id"), "name": name,
                 "prefix": "sk-home", "key_hint": values.get("key_hint") or "sk-...????", "team_id": 1,
                 "person_id": person_id(values.get("person")), "person_name": values.get("person"),
-                "label_ids": [label_by_name(values.get("layer"))["id"]] if label_by_name(values.get("layer")) else [],
-                "labels": [label_by_name(values.get("layer"))] if label_by_name(values.get("layer")) else [],
+                "label_ids": [label["id"]] if label else [],
+                "labels": [label] if label else [],
                 "layer": values.get("layer"), "app": values.get("app"), "device": values.get("device"),
                 "models": [{"id": i, "name": model} for i, model in enumerate(HOME_MODELS, 1)],
                 "requests": stats.get(name, {}).get("requests", 0),
                 "tokens": stats.get(name, {}).get("prompt_tokens", 0) + stats.get(name, {}).get("completion_tokens", 0),
                 "spend_usd": stats.get(name, {}).get("cost_usd", 0.0),
                 "blocked": True, "status": "blocked", "created_at": values.get("created_at"),
+                **quota_fields(name, values, qstats.get(name)),
             })
     rows.sort(key=lambda item: (item.get("created_at") or "", str(item["id"])))
     return {"data": rows, "total": len(rows), "page": 1, "per_page": max(len(rows), 1)}
@@ -381,6 +578,7 @@ def create_key(payload):
         meta.update({"resource_id": resource["id"], "created_at": resource.get("createdAt"),
                      "key_hint": "sk-..." + secret[-4:],
                      "rpm_limit": payload.get("rpm_limit"), "max_parallel_requests": payload.get("max_parallel_requests")})
+        meta.update(validate_quota_updates(payload))
         all_meta = load_json("key_meta.json", {})
         all_meta[name] = meta
         try:
@@ -443,6 +641,7 @@ def block_key(identifier, blocked):
                 values.setdefault("created_at", resource.get("createdAt"))
                 values.setdefault("key_hint", issued.get("key_hint") or ("sk-..." + issued["key"][-4:]))
             values["revoked"] = False
+            values["auto_disabled"] = False
             meta[name] = values
             save_json("key_meta.json", meta)
     return {"ok": True, "blocked": blocked}
@@ -508,12 +707,20 @@ def dispatch(method, target, payload):
             return 200, delete_key(identifier)
         if method == "PATCH" and not action:
             body = payload or {}
-            if set(body) - {"blocked", "status"}:
-                raise APIError(400, "当前仅支持停用或启用设备钥匙。")
+            quota_keys = set(body) & {"quota_tokens", "quota_period", "expires_at", "priority"}
+            status_keys = set(body) & {"blocked", "status"}
+            if set(body) - quota_keys - status_keys:
+                raise APIError(400, "当前仅支持停用/启用设备钥匙或更新配额字段。")
+            if quota_keys:
+                return 200, update_key_meta(identifier, {k: body[k] for k in quota_keys})
             blocked = body.get("blocked", body.get("status") in ("blocked", "revoked"))
             return 200, block_key(identifier, bool(blocked))
         if method == "POST" and action:
             return 200, block_key(identifier, action == "block")
+    if path == "/api/settings" and method in ("GET", "PUT", "POST"):
+        if method == "GET":
+            return 200, get_settings()
+        return 200, set_settings(payload or {})
     if path in ("/api/usage", "/api/usage/summary") and method == "GET":
         return 200, usage()
     if path == "/api/models" and method == "GET":

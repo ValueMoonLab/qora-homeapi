@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
@@ -27,6 +28,104 @@ RATE_WINDOW = 600          # 10 分钟
 RATE_MAX = 5               # 每 IP 最多 5 次领取尝试
 _lock = threading.Lock()
 _attempts = {}
+
+# T3.2 join 防滥用：同一 IP 当日领完第 1 把后，领第 2 把起加 24h 冷却
+# （幂等复用已有钥匙不受限，3 把/IP 限额语义不变）；
+# 全 household（所有 IP 合计）每日新领 key 上限，默认 10，
+# 可用 .env HOMEAPI_JOIN_DAILY_CAP 覆盖（0 = 不限制）。
+JOIN_COOLDOWN_SECONDS = 24 * 3600
+JOIN_STATE = Path(__file__).with_name("join_state.json")
+
+
+def _daily_cap():
+    try:
+        return max(0, int(os.environ.get("HOMEAPI_JOIN_DAILY_CAP", "10") or "10"))
+    except ValueError:
+        return 10
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _today_str():
+    return datetime.now().astimezone().date().isoformat()
+
+
+def _load_state():
+    try:
+        state = json.loads(JOIN_STATE.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            state = {}
+    except (OSError, json.JSONDecodeError):
+        state = {}
+    state.setdefault("issuances", {})   # ip -> {"date": "YYYY-MM-DD", "count": n}
+    state.setdefault("last_issue", {})  # ip -> ISO 时间戳（新发钥匙时刻）
+    return state
+
+
+def _save_state(state):
+    tmp = JOIN_STATE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(JOIN_STATE)
+
+
+def _state_count(state, ip):
+    day = state["issuances"].get(ip)
+    if isinstance(day, dict) and day.get("date") == _today_str():
+        return int(day.get("count", 0) or 0)
+    return 0
+
+
+def _cooldown_locked(state, ip):
+    """调用方需已持有 _lock。返回 (cooling, retry_after_seconds)。"""
+    if _state_count(state, ip) < 1:
+        return False, 0
+    raw = state["last_issue"].get(ip)
+    try:
+        last = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError, AttributeError):
+        return False, 0
+    wait = JOIN_COOLDOWN_SECONDS - (datetime.now(timezone.utc) - last).total_seconds()
+    return wait > 0, max(0, int(wait) + 1)
+
+
+def _record_locked(state, ip):
+    """调用方需已持有 _lock。"""
+    today = _today_str()
+    day = state["issuances"].get(ip)
+    if not isinstance(day, dict) or day.get("date") != today:
+        day = {"date": today, "count": 0}
+    day["count"] = int(day.get("count", 0) or 0) + 1
+    state["issuances"][ip] = day
+    state["last_issue"][ip] = now_iso()
+
+
+def join_cooldown(ip):
+    """返回 (cooling, retry_after_seconds)：当日已新发 ≥1 把且距上次发放不足 24h → 冷却中。"""
+    with _lock:
+        return _cooldown_locked(_load_state(), ip)
+
+
+def household_issued_today():
+    with _lock:
+        state = _load_state()
+        return sum(_state_count(state, ip) for ip in state["issuances"])
+
+
+def record_join_issue(ip):
+    with _lock:
+        state = _load_state()
+        _record_locked(state, ip)
+        _save_state(state)
+
+
+def _retry_hint(seconds):
+    if seconds >= 3600:
+        return f"约 {max(1, round(seconds / 3600))} 小时"
+    return f"约 {max(1, seconds // 60)} 分钟"
 
 
 def _parse_cidrs(raw):
@@ -144,6 +243,16 @@ def join(ip, device, master_key, person=None, layer=None, app=None):
         if len(ip_keys) >= MAX_KEYS_PER_IP:
             return 409, {"error": f"本设备已领满 {MAX_KEYS_PER_IP} 把钥匙，请复用已有钥匙。"}
 
+        # T3.2：新钥匙才受冷却/日限额约束（幂等复用已在上面返回，不受影响）。
+        state = _load_state()
+        cooling, retry_after = _cooldown_locked(state, ip)
+        if cooling:
+            return 429, {"error": f"本台设备今天已经领过一把钥匙啦，换设备领取请 {_retry_hint(retry_after)}后再来。",
+                         "retry_after": retry_after}
+        cap = _daily_cap()
+        if cap and sum(_state_count(state, item) for item in state["issuances"]) >= cap:
+            return 429, {"error": "今天钥匙发完啦，明天再来。"}
+
         person_id = None
         if layer == "app":
             person_id = _ensure_person(person, master_key)
@@ -171,6 +280,8 @@ def join(ip, device, master_key, person=None, layer=None, app=None):
         }
         store[name] = rec
         _save(store)
+        _record_locked(state, ip)
+        _save_state(state)
         return 201, _public(rec, reused=False)
 
 

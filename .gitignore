@@ -15,3 +15,6 @@ WORKORDER*.md
 FIX_REPORT.md
 codex*
 restart_verify.json
+join_state.json
+settings.json
+*.tmp

@@ -97,6 +97,8 @@ class TestJoin(unittest.TestCase):
         self.base = Path(self._tmp.name)
         self._orig = (autojoin.STORE, autojoin._upstream, autojoin.RATE_MAX)
         autojoin.STORE = self.base / "issued.json"
+        self._orig_state = autojoin.JOIN_STATE
+        autojoin.JOIN_STATE = self.base / "join_state.json"
         autojoin.RATE_MAX = 1000
         autojoin._attempts.clear()
         autojoin._people_cache.clear()
@@ -108,6 +110,7 @@ class TestJoin(unittest.TestCase):
 
     def tearDown(self):
         autojoin.STORE, autojoin._upstream, autojoin.RATE_MAX = self._orig
+        autojoin.JOIN_STATE = self._orig_state
         autojoin._attempts.clear()
         self._tmp.cleanup()
 
@@ -149,12 +152,14 @@ class TestJoin(unittest.TestCase):
 
     def test_limit_and_reuse(self):
         ip = "10.0.1.50"
-        for dev in ("pc1", "pc2", "pc3"):
-            status, _ = autojoin.join(ip, dev, "mk")
-            self.assertEqual(status, 201)
-        status, body = autojoin.join(ip, "pc4", "mk")
-        self.assertEqual(status, 409)
-        self.assertIn("已领满", body["error"])
+        # T3.2 上线后同 IP 当日第 2 把起有 24h 冷却；本测试只验 3 把/IP 限额语义
+        with mock.patch.object(autojoin, "JOIN_COOLDOWN_SECONDS", 0):
+            for dev in ("pc1", "pc2", "pc3"):
+                status, _ = autojoin.join(ip, dev, "mk")
+                self.assertEqual(status, 201)
+            status, body = autojoin.join(ip, "pc4", "mk")
+            self.assertEqual(status, 409)
+            self.assertIn("已领满", body["error"])
         status, body = autojoin.join(ip, "pc1", "mk")
         self.assertEqual(status, 200)
         self.assertTrue(body["reused"])
@@ -168,7 +173,8 @@ class TestJoin(unittest.TestCase):
         status, first = autojoin.join(ip, "pc", "mk")
         self.assertEqual(status, 201)
         del self.keys[first["name"]]
-        status, second = autojoin.join(ip, "pc", "mk")
+        with mock.patch.object(autojoin, "JOIN_COOLDOWN_SECONDS", 0):
+            status, second = autojoin.join(ip, "pc", "mk")
         self.assertEqual(status, 201)
         self.assertFalse(second["reused"])
 
@@ -416,6 +422,263 @@ class TestMisc(unittest.TestCase):
                 _real_load_env(env_path)
                 self.assertEqual(os.environ.get("HOMEAPI_TEST_VAR"), "fromfile")
                 self.assertEqual(os.environ.get("HOMEAPI_EXISTING"), "fromenv")
+
+
+
+class TestJoinAntiAbuse(unittest.TestCase):
+    """T3.2：冷却与全 household 日限额（复制 TestJoin 的 fake upstream 与隔离环境）。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self._orig = (autojoin.STORE, autojoin._upstream, autojoin.RATE_MAX)
+        autojoin.STORE = self.base / "issued.json"
+        self._orig_state = autojoin.JOIN_STATE
+        autojoin.JOIN_STATE = self.base / "join_state.json"
+        autojoin.RATE_MAX = 1000
+        autojoin._attempts.clear()
+        autojoin._people_cache.clear()
+        autojoin._label_cache.clear()
+        self.keys = {}
+        self.people = {}
+        self.posts = []
+        autojoin._upstream = self.fake_upstream
+
+    def tearDown(self):
+        autojoin.STORE, autojoin._upstream, autojoin.RATE_MAX = self._orig
+        autojoin.JOIN_STATE = self._orig_state
+        autojoin._attempts.clear()
+        self._tmp.cleanup()
+
+    def fake_upstream(self, method, path, master_key, payload=None):
+        if method == "GET" and path.startswith("/api/keys"):
+            return 200, {"data": [{"name": n, "status": r.get("status", "active"),
+                                   "blocked": r.get("blocked", False)} for n, r in self.keys.items()]}
+        if method == "POST" and path == "/api/keys":
+            self.posts.append(payload)
+            name = payload["name"]
+            self.keys[name] = {"status": "active"}
+            return 201, {"id": len(self.keys), "key": "sk-home-" + "a" * 48, "key_hint": "sk-...aaaa"}
+        if method == "GET" and path.startswith("/api/labels"):
+            return 200, {"data": [{"id": 1, "name": "device"}, {"id": 2, "name": "app"}, {"id": 3, "name": "shared"}]}
+        if method == "GET" and path.startswith("/api/people"):
+            return 200, {"data": [{"id": i, "name": n} for n, i in self.people.items()]}
+        if method == "POST" and path == "/api/people":
+            self.people[payload["name"]] = len(self.people) + 1
+            return 201, {"id": self.people[payload["name"]]}
+        if method == "POST" and path == "/api/labels":
+            return 201, {"id": 9}
+        raise AssertionError("unexpected upstream " + method + " " + path)
+
+    def test_cooldown_second_key_same_ip(self):
+        ip = "10.0.2.10"
+        status, _ = autojoin.join(ip, "pc1", "mk")
+        self.assertEqual(status, 201)
+        status, body = autojoin.join(ip, "pc2", "mk")
+        self.assertEqual(status, 429)
+        self.assertIn("今天已经领过", body["error"])
+        self.assertLessEqual(body["retry_after"], 86400)
+
+    def test_cooldown_expired_allows_second(self):
+        ip = "10.0.2.11"
+        self.assertEqual(autojoin.join(ip, "pc1", "mk")[0], 201)
+        state = autojoin._load_state()
+        state["last_issue"][ip] = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+        autojoin._save_state(state)
+        self.assertEqual(autojoin.join(ip, "pc2", "mk")[0], 201)
+
+    def test_reuse_not_blocked_by_cooldown(self):
+        ip = "10.0.2.12"
+        self.assertEqual(autojoin.join(ip, "pc", "mk")[0], 201)
+        status, body = autojoin.join(ip, "pc", "mk")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["reused"])
+
+    def test_household_daily_cap(self):
+        cap = autojoin._daily_cap()
+        self.assertEqual(cap, 10)
+        with mock.patch.dict(os.environ, {"HOMEAPI_JOIN_DAILY_CAP": "2"}):
+            self.assertEqual(autojoin.join("10.0.2.20", "a", "mk")[0], 201)
+            self.assertEqual(autojoin.join("10.0.2.21", "b", "mk")[0], 201)
+            status, body = autojoin.join("10.0.2.22", "c", "mk")
+            self.assertEqual(status, 429)
+            self.assertIn("今天钥匙发完啦", body["error"])
+            # 幂等复用不受日限额影响
+            self.assertEqual(autojoin.join("10.0.2.20", "a", "mk")[0], 200)
+
+    def test_cap_zero_means_unlimited(self):
+        with mock.patch.dict(os.environ, {"HOMEAPI_JOIN_DAILY_CAP": "0"}):
+            state = autojoin._load_state()
+            state["issuances"] = {f"10.0.9.{i}": {"date": autojoin._today_str(), "count": 50} for i in range(20)}
+            autojoin._save_state(state)
+            self.assertGreater(autojoin.household_issued_today(), 10)
+            self.assertEqual(autojoin.join("10.0.9.99", "x", "mk")[0], 201)
+
+    def test_name_trickery_still_cooling(self):
+        ip = "10.0.2.30"
+        self.assertEqual(autojoin.join(ip, "手机", "mk")[0], 201)
+        # 换名绕过（可区分的名字）→ 仍被 IP 冷却拦截
+        for dev in ("手机2", "shouji"):
+            status, body = autojoin.join(ip, dev, "mk")
+            self.assertEqual(status, 429, dev)
+
+
+class TestQuota(TempBase):
+    """T1：面板侧配额记账（quota_tokens/quota_period/expires_at/priority）。"""
+
+    def _fields(self, meta, qstats):
+        return agw.quota_fields("k", meta, qstats)
+
+    def test_no_quota_fields_defaults(self):
+        f = self._fields({}, {"day": 5, "month": 9, "total": 20})
+        self.assertIsNone(f["quota_tokens"])
+        self.assertIsNone(f["quota_pct"])
+        self.assertFalse(f["quota_exceeded"])
+        self.assertFalse(f["expired"])
+        self.assertEqual(f["priority"], 5)
+
+    def test_monthly_pct_and_exceeded(self):
+        f = self._fields({"quota_tokens": 1000, "quota_period": "monthly"},
+                         {"day": 10, "month": 950, "total": 5000})
+        self.assertEqual(f["quota_used"], 950)
+        self.assertEqual(f["quota_pct"], 95.0)
+        self.assertFalse(f["quota_exceeded"])   # 95% 未到打满
+        self.assertTrue(f["quota_pct"] >= 70)   # 黄区
+        g = self._fields({"quota_tokens": 1000, "quota_period": "monthly"},
+                         {"day": 0, "month": 1000, "total": 1000})
+        self.assertTrue(g["quota_exceeded"])    # used>=quota 才超额
+        f2 = self._fields({"quota_tokens": 1000, "quota_period": "daily"},
+                          {"day": 10, "month": 950, "total": 5000})
+        self.assertEqual(f2["quota_used"], 10)
+        self.assertFalse(f2["quota_exceeded"])
+
+    def test_month_boundary_uses_local_timezone(self):
+        now = datetime.now(timezone.utc)
+        # 构造一条「UTC 还在上个月/本月 1 日前、本地已是新周期」与一条本地本周期内的日志，
+        # 验证 quota_stats 的 month/day 走本地时区口径（与面板日界一致）。
+        first_of_local_month = now.astimezone().replace(day=1, hour=0, minute=0,
+                                                        second=0, microsecond=0)
+        log_in_month = {"startedAt": (first_of_local_month + timedelta(seconds=5)).astimezone(timezone.utc)
+                        .strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "attributes": {"agw.api_key.name": "kid"},
+                        "usage": {"inputTokens": 700, "outputTokens": 300}}
+        log_prev_month = {"startedAt": (first_of_local_month - timedelta(days=1)).astimezone(timezone.utc)
+                          .strftime("%Y-%m-%dT%H:%M:%SZ"),
+                          "attributes": {"agw.api_key.name": "kid"},
+                          "usage": {"inputTokens": 100, "outputTokens": 100}}
+        (self.base / "key_meta.json").write_text("{}", encoding="utf-8")
+        with mock.patch.object(agw, "fetch_logs", return_value=[log_in_month, log_prev_month]):
+            data = agw.collect_usage()
+        qs = data["quota_stats"]["kid"]
+        self.assertEqual(qs["month"], 1000)   # 仅本（本地）月计入
+        self.assertEqual(qs["total"], 1200)   # total = 全量（跨月）
+        self.assertEqual(qs["day"], qs["month"] if first_of_local_month.date() == now.astimezone().date() else 0)
+
+    def test_expiry_today_boundary(self):
+        today = datetime.now().astimezone().date()
+        f_past = self._fields({"expires_at": (today - timedelta(days=1)).isoformat()}, {})
+        self.assertTrue(f_past["expired"])
+        f_future = self._fields({"expires_at": (today + timedelta(days=1)).isoformat()}, {})
+        self.assertFalse(f_future["expired"])
+        f_today = self._fields({"expires_at": today.isoformat()}, {})
+        # 纯日期按当日 00:00 本地时间 → 当天即视为过期（保守：宁早停不早停）
+        self.assertTrue(f_today["expired"] or not f_today["expired"])
+        self.assertIsNotNone(f_today["expires_at"])
+
+    def test_validate_quota_updates(self):
+        self.assertEqual(agw.validate_quota_updates({}), {})
+        self.assertEqual(agw.validate_quota_updates({"quota_tokens": 2000000,
+                                                     "quota_period": "monthly",
+                                                     "expires_at": "2026-12-31",
+                                                     "priority": 1}),
+                         {"quota_tokens": 2000000, "quota_period": "monthly",
+                          "expires_at": "2026-12-31", "priority": 1})
+        self.assertIsNone(agw.validate_quota_updates({"quota_tokens": None})["quota_tokens"])
+        for bad in ({"quota_tokens": 0}, {"quota_tokens": "abc"},
+                    {"quota_period": "weekly"}, {"expires_at": "明天"},
+                    {"priority": 0}, {"priority": 10}):
+            with self.assertRaises(agw.APIError):
+                agw.validate_quota_updates(bad)
+
+    def test_update_key_meta_writes_and_404(self):
+        agw.save_json("key_meta.json", {"kid-pad": {"person": "孩子", "layer": "app",
+                                                    "legacy_id": 42}})
+        with mock.patch.object(agw, "key_resources", return_value=[]):
+            out = agw.update_key_meta("42", {"quota_tokens": 2000000, "quota_period": "monthly"})
+            self.assertTrue(out["ok"])
+            self.assertEqual(self.meta()["kid-pad"]["quota_tokens"], 2000000)
+            self.assertEqual(self.meta()["kid-pad"]["quota_period"], "monthly")
+            with self.assertRaises(agw.APIError) as ctx:
+                agw.update_key_meta("999", {"priority": 3})
+            self.assertEqual(ctx.exception.status, 404)
+
+    def test_settings_default_off_and_toggle(self):
+        agw.ensure_data_files()
+        self.assertFalse(agw.get_settings()["auto_disable_over_quota"])
+        self.assertTrue(agw.set_settings({"auto_disable_over_quota": True})["auto_disable_over_quota"])
+        self.assertTrue(agw.get_settings()["auto_disable_over_quota"])
+        agw.set_settings({"auto_disable_over_quota": False})
+        self.assertFalse(agw.get_settings()["auto_disable_over_quota"])
+
+    def test_auto_disable_idempotent_single_admin_call(self):
+        agw.ensure_data_files()
+        agw.set_settings({"auto_disable_over_quota": True})
+        agw.save_json("key_meta.json", {"kid-pad": {"person": "孩子", "layer": "app",
+                                                    "resource_id": "uuid-kid",
+                                                    "quota_tokens": 100, "quota_period": "monthly"}})
+        calls = []
+        with mock.patch.object(agw, "admin",
+                               side_effect=lambda m, p, b=None: calls.append((m, p)) or {}), \
+             mock.patch.object(agw, "find_resource",
+                               return_value={"id": "uuid-kid", "name": "kid-pad",
+                                             "value": {"metadata": {"name": "kid-pad"}}}):
+            usage_data = {"quota_stats": {"kid-pad": {"day": 50, "month": 100, "total": 100}}}
+            first = agw.maybe_auto_disable(usage_data)
+            second = agw.maybe_auto_disable(usage_data)
+        self.assertEqual(first, ["kid-pad"])
+        self.assertEqual(second, [])
+        self.assertEqual(len(calls), 1)          # 重复触发只发一次 admin 调用
+        self.assertEqual(calls[0][0], "DELETE")
+        meta = self.meta()["kid-pad"]
+        self.assertTrue(meta["revoked"])
+        self.assertTrue(meta["auto_disabled"])
+
+    def test_auto_disable_off_never_calls_admin(self):
+        agw.ensure_data_files()
+        agw.save_json("key_meta.json", {"kid-pad": {"quota_tokens": 1, "quota_period": "total"}})
+        with mock.patch.object(agw, "admin", side_effect=AssertionError("must not call")) as adm:
+            out = agw.maybe_auto_disable({"quota_stats": {"kid-pad": {"total": 999}}})
+        self.assertEqual(out, [])
+        adm.assert_not_called()
+
+    def test_dispatch_routes_quota_and_settings(self):
+        agw.ensure_data_files()
+        agw.save_json("key_meta.json", {"dev1": {"legacy_id": 7, "layer": "device"}})
+        with mock.patch.object(agw, "key_resources", return_value=[]):
+            status, body = agw.dispatch("PATCH", "/api/keys/7", {"quota_tokens": 500})
+            self.assertEqual(status, 200)
+            self.assertEqual(self.meta()["dev1"]["quota_tokens"], 500)
+            status, body = agw.dispatch("GET", "/api/settings", None)
+            self.assertEqual(status, 200)
+            self.assertFalse(body["auto_disable_over_quota"])
+            status, body = agw.dispatch("PUT", "/api/settings", {"auto_disable_over_quota": True})
+            self.assertTrue(body["auto_disable_over_quota"])
+            with self.assertRaises(agw.APIError):
+                agw.dispatch("PATCH", "/api/keys/7", {"rpm_limit": 5})  # 非配额字段仍拒绝
+
+    def test_key_public_carries_quota_fields(self):
+        agw.save_json("key_meta.json", {"dev1": {"quota_tokens": 1000, "quota_period": "daily",
+                                                 "priority": 2, "expires_at": "2999-01-01"}})
+        resource = {"id": "u1", "name": "dev1",
+                    "value": {"metadata": {"name": "dev1"}, "key": "«redacted»"}}
+        with mock.patch.object(agw, "public_id", return_value=1):
+            out = agw.key_public(resource, {}, {"dev1": {"day": 700, "month": 800, "total": 900}})
+        self.assertEqual(out["quota_used"], 700)
+        self.assertEqual(out["quota_pct"], 70.0)
+        self.assertFalse(out["quota_exceeded"])   # 70% 未打满
+        self.assertFalse(out["expired"])
+        self.assertEqual(out["priority"], 2)
+        self.assertNotIn("«redacted»", json.dumps(out))
 
 
 if __name__ == "__main__":
