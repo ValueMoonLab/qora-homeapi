@@ -681,5 +681,99 @@ class TestQuota(TempBase):
         self.assertNotIn("«redacted»", json.dumps(out))
 
 
+class TestBugHunterFixes(TempBase):
+    """bug-hunter 批次修复的回归：BUG-1/2/3/4/8/9。"""
+
+    def _join_env(self):
+        self._orig = (autojoin.STORE, autojoin._upstream, autojoin.JOIN_STATE, autojoin.RATE_MAX)
+        autojoin.STORE = self.base / "issued.json"
+        autojoin.JOIN_STATE = self.base / "join_state.json"
+        autojoin.RATE_MAX = 1000
+        autojoin._attempts.clear()
+        autojoin._people_cache.clear()
+        autojoin._label_cache.clear()
+        self.jkeys = {}
+
+        def fake_upstream(method, path, master_key, payload=None):
+            if method == "GET" and path.startswith("/api/keys"):
+                return 200, {"data": [{"name": n, "status": "active", "blocked": False} for n in self.jkeys]}
+            if method == "POST" and path == "/api/keys":
+                name = payload["name"]
+                self.jkeys[name] = True
+                return 201, {"id": len(self.jkeys), "key": "sk-home-" + "b" * 48, "key_hint": "sk-...bbbb"}
+            if method == "GET" and path.startswith("/api/labels"):
+                return 200, {"data": [{"id": 1, "name": "device"}, {"id": 2, "name": "app"}, {"id": 3, "name": "shared"}]}
+            if method == "POST" and path == "/api/labels":
+                return 201, {"id": 9}
+            raise AssertionError("unexpected " + method + " " + path)
+        autojoin._upstream = fake_upstream
+
+    def tearDown(self):
+        if hasattr(self, "_orig"):
+            autojoin.STORE, autojoin._upstream, autojoin.JOIN_STATE, autojoin.RATE_MAX = self._orig
+            autojoin._attempts.clear()
+
+    def test_midnight_crossing_still_cooling(self):
+        # BUG-1：当日计数翻篇后，last_issue 时间戳仍须挡住第 2 把
+        self._join_env()
+        ip = "10.0.3.1"
+        self.assertEqual(autojoin.join(ip, "d1", "mk")[0], 201)
+        state = autojoin._load_state()
+        state["issuances"][ip]["date"] = "2000-01-01"  # 模拟跨午夜后 date 已过期
+        autojoin._save_state(state)
+        status, body = autojoin.join(ip, "d2", "mk")
+        self.assertEqual(status, 429)
+        self.assertLessEqual(body["retry_after"], 86400)
+
+    def test_patch_mixed_quota_and_blocked(self):
+        # BUG-2：同 body 的配额 + 停用必须都生效
+        agw.save_json("key_meta.json", {"dev1": {"resource_id": "r1", "layer": "device"}})
+        with mock.patch.object(agw, "key_resources", return_value=[]), \
+             mock.patch.object(agw, "block_key", return_value={"ok": True}) as bk:
+            status, body = agw.dispatch("PATCH", "/api/keys/r1",
+                                        {"quota_tokens": 1000, "blocked": True})
+        self.assertEqual(status, 200)
+        bk.assert_called_once_with("r1", True)
+        self.assertEqual(self.meta()["dev1"]["quota_tokens"], 1000)
+
+    def test_patch_empty_body_rejected(self):
+        # BUG-4：空 PATCH / blocked:null 不再静默 unblock
+        agw.save_json("key_meta.json", {"dev1": {"resource_id": "r1"}})
+        with mock.patch.object(agw, "block_key") as bk:
+            for body in ({}, {"blocked": None}):
+                with self.assertRaises(agw.APIError):
+                    agw.dispatch("PATCH", "/api/keys/r1", body)
+            bk.assert_not_called()
+
+    def test_create_key_validates_before_admin_put(self):
+        # BUG-3：非法配额 → 400 且网关零写入（不留孤儿钥匙）
+        with mock.patch.object(agw, "key_resources", return_value=[]), \
+             mock.patch.object(agw, "admin") as adm:
+            with self.assertRaises(agw.APIError):
+                agw.create_key({"name": "dev-ok", "quota_period": "weekly"})
+            adm.assert_not_called()
+
+    def test_create_key_name_charset_enforced(self):
+        # BUG-9：新钥匙名禁空格/中文/斜杠
+        with mock.patch.object(agw, "key_resources", return_value=[]):
+            for bad in ("lan test", "lan测试", "a/b", "中文"):
+                with self.assertRaises(agw.APIError):
+                    agw.create_key({"name": bad})
+
+    def test_dispatch_unquotes_identifier(self):
+        # BUG-9 纵深：编码名按名寻址先解码
+        agw.save_json("key_meta.json", {"lan test": {"resource_id": "r9"}})
+        with mock.patch.object(agw, "update_key_meta", return_value={"ok": True}) as up:
+            agw.dispatch("PATCH", "/api/keys/lan%20test", {"quota_tokens": 10})
+        up.assert_called_once_with("lan test", {"quota_tokens": 10})
+
+    def test_settings_string_false_is_false(self):
+        # BUG-8：布尔强转语义
+        for raw, want in (("false", False), ("0", False), ("off", False),
+                          ("true", True), ("1", True), (1, True), (0, False)):
+            out = agw.set_settings({"auto_disable_over_quota": raw})
+            self.assertEqual(out["auto_disable_over_quota"], want, repr(raw))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

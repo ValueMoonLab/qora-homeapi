@@ -78,10 +78,12 @@ def _state_count(state, ip):
 
 
 def _cooldown_locked(state, ip):
-    """调用方需已持有 _lock。返回 (cooling, retry_after_seconds)。"""
-    if _state_count(state, ip) < 1:
-        return False, 0
+    """调用方需已持有 _lock。返回 (cooling, retry_after_seconds)。
+    以 last_issue 时间戳为准（不依赖当日计数）：跨午夜重试同样被 24h 冷却覆盖。
+    从未发放过的 IP 没有 last_issue → 直接放行。"""
     raw = state["last_issue"].get(ip)
+    if raw is None:
+        return False, 0
     try:
         last = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
         if last.tzinfo is None:
@@ -185,7 +187,9 @@ def _upstream(method, path, master_key, payload=None):
         "Accept-Encoding": "identity",
     })
     try:
-        with urlopen(req, timeout=30) as r:
+        # BUG-6：join() 全程持 _lock，最坏 4 次上游调用都发生在此期间；
+        # 30s 超时会让上游半挂起时拖死整条 /join 链，收紧到 10s。
+        with urlopen(req, timeout=10) as r:
             return r.status, json.loads(r.read())
     except HTTPError as e:
         try:
@@ -279,9 +283,12 @@ def join(ip, device, master_key, person=None, layer=None, app=None):
             "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
         store[name] = rec
-        _save(store)
+        # BUG-5：先持久化冷却/日限计数，再写钥匙记录。崩溃窗口从"丢节流
+        # （fail-open，可白嫖钥匙）"翻转为"丢钥匙记录（fail-closed，重试撞
+        # 409 同名已存在，管理员可见可修）"——限流器宁严勿松。
         _record_locked(state, ip)
         _save_state(state)
+        _save(store)
         return 201, _public(rec, reused=False)
 
 

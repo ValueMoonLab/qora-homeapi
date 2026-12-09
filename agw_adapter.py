@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 
 import envfile
@@ -281,11 +281,23 @@ def get_settings():
     return out
 
 
+def _coerce_bool(value):
+    """严格布尔解析：字符串 "false"/"0"/"off"/"no"/"" 一律 False，"true"/"1"/"on"/"yes" 才 True。
+    BUG-8：裸 bool() 会把 "false" 判成 True，而这个开关会批量删除超配额钥匙资源。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
 def set_settings(payload):
     with LOCK:
         current = get_settings()
         if "auto_disable_over_quota" in payload:
-            current["auto_disable_over_quota"] = bool(payload["auto_disable_over_quota"])
+            current["auto_disable_over_quota"] = _coerce_bool(payload["auto_disable_over_quota"])
         save_json("settings.json", current)
     return current
 
@@ -464,18 +476,35 @@ def collect_usage():
     }
 
 
+USAGE_LOCK = threading.Lock()  # 只保护缓存结构本身，不覆盖网络 I/O（BUG-7）
+_usage_inflight = [False]
+
+
 def usage():
-    with LOCK:
-        if USAGE_CACHE["data"] is None or time.monotonic() - USAGE_CACHE["at"] > 5:
-            USAGE_CACHE["data"] = collect_usage()
+    # BUG-7：collect_usage() 最多 100 页 admin 拉取 + maybe_auto_disable 逐钥匙调用，
+    # 绝不能在全局写锁 LOCK 内执行——否则面板每 5s 刷新会把 create/block/patch 全部排死。
+    # 缓存读写用独立小锁；重算期间其他线程直接返回旧缓存（可容忍的陈旧值）。
+    with USAGE_LOCK:
+        fresh = USAGE_CACHE["data"] is not None and time.monotonic() - USAGE_CACHE["at"] <= 5
+        if not fresh and not _usage_inflight[0]:
+            _usage_inflight[0] = True
+        else:
+            return USAGE_CACHE["data"]
+    try:
+        data = collect_usage()
+        # T1：超配额自动停用只挂在这条面板刷新路径上（5s 缓存），
+        # 开关默认关；推理 /v1 转发热路径完全不经过这里。
+        try:
+            maybe_auto_disable(data)
+        except (OSError, KeyError, TypeError, ValueError, APIError):
+            pass
+        with USAGE_LOCK:
+            USAGE_CACHE["data"] = data
             USAGE_CACHE["at"] = time.monotonic()
-            # T1：超配额自动停用只挂在这条面板刷新路径上（5s 缓存），
-            # 开关默认关；推理 /v1 转发热路径完全不经过这里。
-            try:
-                maybe_auto_disable(USAGE_CACHE["data"])
-            except (OSError, KeyError, TypeError, ValueError, APIError):
-                pass
-        return USAGE_CACHE["data"]
+        return data
+    finally:
+        with USAGE_LOCK:
+            _usage_inflight[0] = False
 
 
 def key_public(resource, stats=None, quota_stats=None):
@@ -527,7 +556,7 @@ def key_public(resource, stats=None, quota_stats=None):
 
 
 def list_keys():
-    data = usage()
+    data = usage() or {}  # 冷启动瞬间可能无缓存
     stats = {item["key_name"]: item for item in data.get("by_key", [])}
     qstats = data.get("quota_stats", {})
     rows = [key_public(resource, stats, qstats) for resource in key_resources()]
@@ -557,8 +586,10 @@ def list_keys():
 
 def create_key(payload):
     name = str(payload.get("name") or "").strip()
-    if not name or len(name) > 128:
-        raise APIError(400, "钥匙名称无效。")
+    if not name or len(name) > 128 or not all(c.isascii() and (c.isalnum() or c in "-_.") for c in name):
+        # BUG-9：钥匙名限 [A-Za-z0-9._-]，杜绝空格/中文/%2F 造成的按名寻址不可达
+        raise APIError(400, "钥匙名称无效（仅限字母、数字、-_.）。")
+    quota_updates = validate_quota_updates(payload)  # BUG-3：先校验后建资源，非法配额不再留孤儿钥匙
     secret = "sk-home-" + secrets.token_hex(24)
     value = {"key": secret, "metadata": {"name": name}}
     models = payload.get("models") or []
@@ -578,7 +609,7 @@ def create_key(payload):
         meta.update({"resource_id": resource["id"], "created_at": resource.get("createdAt"),
                      "key_hint": "sk-..." + secret[-4:],
                      "rpm_limit": payload.get("rpm_limit"), "max_parallel_requests": payload.get("max_parallel_requests")})
-        meta.update(validate_quota_updates(payload))
+        meta.update(quota_updates)  # BUG-3：复用入口处已校验的结果
         all_meta = load_json("key_meta.json", {})
         all_meta[name] = meta
         try:
@@ -703,6 +734,7 @@ def dispatch(method, target, payload):
     match = re.fullmatch(r"/api/keys/([^/]+)(?:/(block|unblock))?", path)
     if match:
         identifier, action = match.groups()
+        identifier = unquote(identifier)  # BUG-9 纵深：历史遗留的编码名也可按名寻址
         if method == "DELETE" and not action:
             return 200, delete_key(identifier)
         if method == "PATCH" and not action:
@@ -711,10 +743,20 @@ def dispatch(method, target, payload):
             status_keys = set(body) & {"blocked", "status"}
             if set(body) - quota_keys - status_keys:
                 raise APIError(400, "当前仅支持停用/启用设备钥匙或更新配额字段。")
+            if not quota_keys and not status_keys:
+                raise APIError(400, "没有可更新的字段。")  # BUG-4：空 PATCH 不再静默 unblock
+            result = {}
             if quota_keys:
-                return 200, update_key_meta(identifier, {k: body[k] for k in quota_keys})
-            blocked = body.get("blocked", body.get("status") in ("blocked", "revoked"))
-            return 200, block_key(identifier, bool(blocked))
+                result.update(update_key_meta(identifier, {k: body[k] for k in quota_keys}))
+            if status_keys:
+                if "blocked" in body and body["blocked"] is None:
+                    raise APIError(400, "blocked 不能为空。")
+                if "blocked" in body and not isinstance(body["blocked"], bool):
+                    raise APIError(400, "blocked 需要布尔值。")
+                blocked = body["blocked"] if "blocked" in body else body.get("status") in ("blocked", "revoked")
+                block_key(identifier, bool(blocked))
+                result.update({"ok": True, "blocked": bool(blocked)})
+            return 200, result  # BUG-2：配额与停用字段同 body 时都生效，不再静默丢弃
         if method == "POST" and action:
             return 200, block_key(identifier, action == "block")
     if path == "/api/settings" and method in ("GET", "PUT", "POST"):
