@@ -586,9 +586,9 @@ def list_keys():
 
 def create_key(payload):
     name = str(payload.get("name") or "").strip()
-    if not name or len(name) > 128 or not all(c.isascii() and (c.isalnum() or c in "-_.") for c in name):
-        # BUG-9：钥匙名限 [A-Za-z0-9._-]，杜绝空格/中文/%2F 造成的按名寻址不可达
-        raise APIError(400, "钥匙名称无效（仅限字母、数字、-_.）。")
+    if not name or len(name) > 128 or any(c in "/?#%& " or ord(c) < 32 for c in name):
+        # BUG-9：名字禁 URL 保留字符/空白（破坏按名寻址路由），中文设备名保留可用
+        raise APIError(400, "钥匙名称无效（不能含空格或 /?#%& 等字符）。")
     quota_updates = validate_quota_updates(payload)  # BUG-3：先校验后建资源，非法配额不再留孤儿钥匙
     secret = "sk-home-" + secrets.token_hex(24)
     value = {"key": secret, "metadata": {"name": name}}

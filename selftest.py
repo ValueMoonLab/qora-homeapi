@@ -754,11 +754,17 @@ class TestBugHunterFixes(TempBase):
             adm.assert_not_called()
 
     def test_create_key_name_charset_enforced(self):
-        # BUG-9：新钥匙名禁空格/中文/斜杠
-        with mock.patch.object(agw, "key_resources", return_value=[]):
-            for bad in ("lan test", "lan测试", "a/b", "中文"):
+        # BUG-9：名字禁空格/URL 保留符（中文允许，autojoin 中文设备名照常可用）
+        with mock.patch.object(agw, "key_resources", return_value=[]), \
+             mock.patch.object(agw, "admin", return_value={"resources": [{"id": "z1"}]}), \
+             mock.patch.object(agw, "infer_meta", return_value={}), \
+             mock.patch.object(agw, "secret", create=False) if False else mock.patch("secrets.token_hex", return_value="c"*48):
+            for bad in ("lan test", "a/b", "a?x", "a#1", "a%20b", "a&b"):
                 with self.assertRaises(agw.APIError):
                     agw.create_key({"name": bad})
+            # 中文名应通过名称校验（后续 admin 已 mock，正常创建）
+            status, out = agw.create_key({"name": "lan-10-0-0-5-电视"})
+            self.assertEqual(status, 201)
 
     def test_dispatch_unquotes_identifier(self):
         # BUG-9 纵深：编码名按名寻址先解码
