@@ -377,10 +377,10 @@ footer .fr{justify-self:end}
     <div class="ui-title">领取设备钥匙 · /join</div>
     <div class="jd-body">
       <label for="jd-name">设备名</label>
-      <input type="text" id="jd-name" value="妈妈的手机" maxlength="24">
+      <input type="text" id="jd-name" value="女主人的手机" maxlength="24">
       <label for="jd-person">归属人（可选）</label>
       <select id="jd-person">
-        <option>妈妈</option><option>爸爸</option><option>孩子</option><option>不归属</option>
+        <option>女主人</option><option>男主人</option><option>孩子</option><option>不归属</option>
       </select>
       <button class="jd-btn" id="jd-go" type="button">领取钥匙</button>
       <div class="jd-result" id="jd-result" aria-live="polite">
@@ -408,23 +408,23 @@ footer .fr{justify-self:end}
 
   <div class="fmod">
     <div class="frag rv" data-ui aria-label="钥匙分组示例">
-      <div class="mini-row"><span class="dot"></span><span class="mname">workbuddy</span><span class="mval">爸爸 · 应用</span></div>
-      <div class="mini-row"><span class="dot"></span><span class="mname">妈妈的手机</span><span class="mval">妈妈 · 设备</span></div>
+      <div class="mini-row"><span class="dot"></span><span class="mname">workbuddy</span><span class="mval">男主人 · 应用</span></div>
+      <div class="mini-row"><span class="dot"></span><span class="mname">女主人的手机</span><span class="mval">女主人 · 设备</span></div>
       <div class="mini-row"><span class="dot"></span><span class="mname">客厅共用</span><span class="mval">共用</span></div>
       <div class="mini-row"><span class="dot grey"></span><span class="mname">旧平板</span><span class="mval">已停用</span></div>
     </div>
     <div class="ftxt rv d1">
       <h3>钥匙按人、按层分组</h3>
-      <p>应用、设备、共用三层，每把钥匙归属到人。爸爸的工作工具、妈妈的手机、孩子的平板，各用各的，互不干扰。</p>
+      <p>应用、设备、共用三层，每把钥匙归属到人。男主人的工作工具、女主人的手机、孩子的平板，各用各的，互不干扰。</p>
       <p>停用一把钥匙，对应的设备立刻断线；重新启用，原钥匙继续有效，不用重新配置。</p>
     </div>
   </div>
 
   <div class="fmod">
     <div class="frag rv" data-ui aria-label="用量记账示例">
-      <div class="mini-row"><span class="mname">爸爸</span><span class="mval">1,204 次 · 38.2 万 tokens</span></div>
+      <div class="mini-row"><span class="mname">男主人</span><span class="mval">1,204 次 · 38.2 万 tokens</span></div>
       <div class="bar"><i style="width:72%"></i></div>
-      <div class="mini-row" style="margin-top:6px"><span class="mname">妈妈</span><span class="mval">317 次 · 9.6 万 tokens</span></div>
+      <div class="mini-row" style="margin-top:6px"><span class="mname">女主人</span><span class="mval">317 次 · 9.6 万 tokens</span></div>
       <div class="bar"><i style="width:24%"></i></div>
       <div class="mini-row" style="margin-top:6px"><span class="mname">孩子</span><span class="mval">96 次 · 2.1 万 tokens</span></div>
       <div class="bar"><i style="width:8%"></i></div>
@@ -513,12 +513,12 @@ curl http://主机:4000/v1/chat/completions \
 <section class="board-section" id="keys" aria-label="钥匙板">
   <div class="board-cap">一块钥匙板，全家谁在用、用了多少、哪把停着。点开任意一行。</div>
   <div class="board" data-ui id="board">
-    <button class="brow crop-top" type="button" data-detail="应用层钥匙，绑定爸爸的写作工具。夜间长文任务都记在这里。">
-      <span class="bname">workbuddy</span><span class="bfact f1">爸爸</span><span class="bfact f2">1,204 次</span><span class="bfact f3">38.2 万 tokens</span><span class="bstat">在用</span>
+    <button class="brow crop-top" type="button" data-detail="应用层钥匙，绑定男主人的写作工具。夜间长文任务都记在这里。">
+      <span class="bname">workbuddy</span><span class="bfact f1">男主人</span><span class="bfact f2">1,204 次</span><span class="bfact f3">38.2 万 tokens</span><span class="bstat">在用</span>
       <span class="bdetail" hidden></span>
     </button>
-    <button class="brow" type="button" data-detail="设备层钥匙，妈妈的手机聊天应用在用。重复领取返回同一把。">
-      <span class="bname">妈妈的手机</span><span class="bfact f1">妈妈</span><span class="bfact f2">317 次</span><span class="bfact f3">9.6 万 tokens</span><span class="bstat">在用</span>
+    <button class="brow" type="button" data-detail="设备层钥匙，女主人的手机聊天应用在用。重复领取返回同一把。">
+      <span class="bname">女主人的手机</span><span class="bfact f1">女主人</span><span class="bfact f2">317 次</span><span class="bfact f3">9.6 万 tokens</span><span class="bstat">在用</span>
       <span class="bdetail" hidden></span>
     </button>
     <button class="brow" type="button" data-detail="设备层钥匙，孩子的平板学习应用在用。用量单独记账，家长面板可见。">
@@ -529,8 +529,8 @@ curl http://主机:4000/v1/chat/completions \
       <span class="bname">客厅共用</span><span class="bfact f1">共用</span><span class="bfact f2">58 次</span><span class="bfact f3">1.4 万 tokens</span><span class="bstat">在用</span>
       <span class="bdetail">共用层钥匙，客厅音箱与家庭脚本共用。不归属到个人，用量计入「共用」。</span>
     </button>
-    <button class="brow" type="button" data-detail="应用层钥匙，爸爸的编程助手在用。模型切换由网关完成，客户端无感。">
-      <span class="bname">qoder</span><span class="bfact f1">爸爸</span><span class="bfact f2">442 次</span><span class="bfact f3">21.7 万 tokens</span><span class="bstat">在用</span>
+    <button class="brow" type="button" data-detail="应用层钥匙，男主人的编程助手在用。模型切换由网关完成，客户端无感。">
+      <span class="bname">qoder</span><span class="bfact f1">男主人</span><span class="bfact f2">442 次</span><span class="bfact f3">21.7 万 tokens</span><span class="bstat">在用</span>
       <span class="bdetail" hidden></span>
     </button>
     <button class="brow" type="button" data-detail="已停用的旧平板钥匙。停用立即断线；重新启用时原钥匙继续有效。">
@@ -538,7 +538,7 @@ curl http://主机:4000/v1/chat/completions \
       <span class="bdetail" hidden></span>
     </button>
     <button class="brow crop-bot" type="button" data-detail="设备层钥匙，书房台式机在用。">
-      <span class="bname">书房台式机</span><span class="bfact f1">爸爸</span><span class="bfact f2">203 次</span><span class="bfact f3">7.8 万 tokens</span><span class="bstat">在用</span>
+      <span class="bname">书房台式机</span><span class="bfact f1">男主人</span><span class="bfact f2">203 次</span><span class="bfact f3">7.8 万 tokens</span><span class="bstat">在用</span>
       <span class="bdetail" hidden></span>
     </button>
   </div>

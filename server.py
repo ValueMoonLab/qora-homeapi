@@ -217,7 +217,7 @@ white-space:pre-wrap;word-break:break-all;font-size:13px}
 <h1>🏠 Home API · 领取设备钥匙</h1>
 <p class="hint">三层模型：家庭成员 → 设备 → 应用/智能体；共用设备不挂成员。</p>
 <input id="dev" placeholder="设备名（如：小米手机 / 客厅电视）">
-<input id="person" placeholder="家庭成员（如：爸爸 / 妈妈 / 孩子；共用设备留空）" style="margin-top:10px">
+<input id="person" placeholder="家庭成员（如：男主人 / 女主人 / 孩子；共用设备留空）" style="margin-top:10px">
 <input id="app" placeholder="应用/智能体名（如：Qoder / 小月月；可留空）" style="margin-top:10px">
 <button onclick="claim()">领取钥匙</button>
 <pre id="out">等待领取…</pre>
